@@ -8,3 +8,6 @@ Vendor/
 *.xcworkspace/
 *.ipa
 *.sha256
+*.zip
+__pycache__/
+*.pyc

@@ -106,7 +106,13 @@ public final class FCStyles3Bridge: @unchecked Sendable {
                 if let patched = try? porter.patch(heicData, options: directOpts) {
                     heicData = patched.data
                     styles3Applied = true
-                    status += " + Styles 3 (\(patched.report.mode.rawValue))"
+                    if let skip = patched.report.findFacesSkipped {
+                        status += " + Styles 3 (No Face: \(skip))"
+                    } else if patched.report.estimatedPeople {
+                        status += " + Styles 3 SoftSkin"
+                    } else {
+                        status += " + Styles 3 (\(patched.report.mode.rawValue))"
+                    }
                 }
             }
 
@@ -120,7 +126,11 @@ public final class FCStyles3Bridge: @unchecked Sendable {
                         heicData = patched.data
                         embeddedHDR = false
                         styles3Applied = true
-                        status = "Styles 3 HEIC (Soft Skin/Texture)"
+                        if let skip = patched.report.findFacesSkipped {
+                            status = "Styles 3 HEIC (No Face: \(skip))"
+                        } else {
+                            status = "Styles 3 HEIC (Soft Skin/Texture)"
+                        }
                     }
                 }
             }

@@ -9,50 +9,66 @@ public struct CameraView: View {
     public init() {}
 
     public var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            // Zero-overhead hardware camera preview
-            FCCameraPreviewView(camera: camera) { viewPt, devPt in
-                app.handleTapToFocus(viewPoint: viewPt, devicePoint: devPt)
-            }
-            .ignoresSafeArea()
+        GeometryReader { geo in
+            let scrW = max(geo.size.width, 1)
+            let scrH = max(geo.size.height, 1)
+            let screenRatio = scrW / scrH
+            let targetRatio = app.aspectRatio.targetWidthOverHeight(isLandscape: false, screenPortraitRatio: screenRatio)
+            let fitW: CGFloat = (app.aspectRatio == .full) ? scrW : min(scrW, scrH * targetRatio)
+            let fitH: CGFloat = (app.aspectRatio == .full) ? scrH : (fitW / targetRatio)
 
             ZStack {
-                if let pt = app.focusReticlePoint {
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.yellow, lineWidth: 1.5)
-                        .frame(width: 68, height: 68)
-                        .position(pt)
-                }
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
+                Color.black.ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                topStatusBar
-                Spacer()
-                if let toast = app.toastMessage {
-                    toastBanner(toast)
-                        .padding(.bottom, 8)
+                // Aspect-ratio-accurate hardware preview: matches saved photo pixel-for-pixel!
+                ZStack {
+                    FCCameraPreviewView(
+                        camera: camera,
+                        extraDigitalScale: camera.state.digitalCropFactor,
+                        onTapFocus: { viewPt, devPt in
+                            app.handleTapToFocus(viewPoint: viewPt, devicePoint: devPt)
+                        },
+                        onPinchZoom: { z in
+                            app.handlePinchZoom(z)
+                        }
+                    )
+                    if let pt = app.focusReticlePoint {
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.yellow, lineWidth: 1.5)
+                            .frame(width: 68, height: 68)
+                            .position(pt)
+                            .allowsHitTesting(false)
+                    }
                 }
-                if let prog = app.captureProgress {
-                    progressBanner(prog)
-                        .padding(.bottom, 8)
-                }
-                contextualControlsBar
-                    .padding(.bottom, 10)
-                if !app.isFrontCamera {
+                .frame(width: fitW, height: fitH)
+                .clipped()
+                .onAppear { app.screenPortraitRatio = screenRatio }
+                .onChange(of: screenRatio) { _, newVal in app.screenPortraitRatio = newVal }
+
+                VStack(spacing: 0) {
+                    topStatusBar
+                    Spacer()
+                    if let toast = app.toastMessage {
+                        toastBanner(toast)
+                            .padding(.bottom, 8)
+                    }
+                    if let prog = app.captureProgress {
+                        progressBanner(prog)
+                            .padding(.bottom, 8)
+                    }
+                    contextualControlsBar
+                        .padding(.bottom, 10)
                     lensPickerBar
                         .padding(.bottom, 12)
+                    modeSelectorBar
+                        .padding(.bottom, 16)
+                    shutterRow
+                        .padding(.bottom, 22)
                 }
-                modeSelectorBar
-                    .padding(.bottom, 16)
-                shutterRow
-                    .padding(.bottom, 22)
+                .padding(.horizontal, 14)
             }
-            .padding(.horizontal, 14)
         }
+        .ignoresSafeArea()
         .onAppear { app.onAppear() }
         .onDisappear { app.onDisappear() }
         .onChange(of: scenePhase) { _, newPhase in
@@ -103,6 +119,18 @@ public struct CameraView: View {
 
             Spacer()
 
+            // Aspect Ratio Selector (matches preview & saved photo 1:1)
+            Button {
+                app.cycleAspectRatio()
+            } label: {
+                Text(app.aspectRatio.rawValue)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
+            }
+
             // Quick Face Smoothing Toggle
             Button {
                 app.toggleFaceSmoothing()
@@ -129,7 +157,7 @@ public struct CameraView: View {
                     .background(.ultraThinMaterial, in: Circle())
             }
         }
-        .padding(.top, 12)
+        .padding(.top, 50)
     }
 
     // MARK: - Contextual Mode Controls
@@ -211,19 +239,23 @@ public struct CameraView: View {
         }
     }
 
-    // MARK: - Lens Bar (0.5x / 1x / 2x / 4x 100mm)
+    // MARK: - Lens / Zoom Bar (0.5x / 1x / 2x / 4x / 8x on Back; 1x / 2x / 4x / 8x on Front)
 
     private var lensPickerBar: some View {
-        HStack(spacing: 12) {
-            ForEach(FCLensChoice.allCases) { choice in
-                let isSel = app.lens == choice
+        let choices: [FCLensChoice] = app.isFrontCamera
+            ? [.wide, .crop2x, .tele4x, .tele8x]
+            : FCLensChoice.allCases
+        let activeZoom = camera.state.displayZoomFactor
+        return HStack(spacing: 10) {
+            ForEach(choices) { choice in
+                let isSel = abs(activeZoom - choice.displayZoom) < (choice == .ultraWide ? 0.25 : (choice.displayZoom >= 4.0 ? 0.9 : 0.4))
                 Button {
                     app.selectLens(choice)
                 } label: {
-                    Text(choice.rawValue)
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                    Text(isSel ? String(format: "%.1f×", activeZoom).replacingOccurrences(of: ".0×", with: "×") : choice.rawValue)
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
                         .foregroundStyle(isSel ? .yellow : .white)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 42, height: 42)
                         .background(isSel ? Color.black.opacity(0.75) : Color.black.opacity(0.42), in: Circle())
                         .overlay(Circle().stroke(isSel ? Color.yellow : Color.white.opacity(0.25), lineWidth: isSel ? 1.5 : 1))
                 }
@@ -341,11 +373,18 @@ public struct CameraView: View {
             Form {
                 Section("Skin Smoothing & Texture (Pore-Preserving)") {
                     Toggle("Face Smoothing", isOn: $app.recipe.faceSmoothingEnabled)
-                    sliderRow("Skin Smooth", value: $app.recipe.skinSmoothing, range: 0...1)
+                    sliderRow("Skin Smooth", value: $app.recipe.skinSmoothing, range: 0...1, enablesSkin: true)
                     sliderRow("Micro-Texture (Pores)", value: $app.recipe.microTexture, range: 0...1)
-                    sliderRow("Redness Evening", value: $app.recipe.rednessEvening, range: 0...1)
-                    sliderRow("Soft Glow", value: $app.recipe.skinGlow, range: 0...1)
+                    sliderRow("Redness Evening", value: $app.recipe.rednessEvening, range: 0...1, enablesSkin: true)
+                    sliderRow("Soft Glow", value: $app.recipe.skinGlow, range: 0...1, enablesSkin: true)
                     sliderRow("Film Grain", value: $app.recipe.filmGrain, range: 0...1)
+                }
+
+                Section("Aspect Ratio") {
+                    Picker("Photo Ratio", selection: $app.aspectRatio) {
+                        ForEach(FCAspectRatio.allCases) { r in Text(r.rawValue).tag(r) }
+                    }
+                    .pickerStyle(.segmented)
                 }
 
                 Section("Portrait Optical Bokeh") {
@@ -371,7 +410,7 @@ public struct CameraView: View {
         }
     }
 
-    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, enablesSkin: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title).font(.subheadline)
@@ -380,8 +419,12 @@ public struct CameraView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Slider(value: value, in: range)
-                .tint(.yellow)
+            Slider(value: value, in: range) { editing in
+                if !editing && enablesSkin && value.wrappedValue > 0.01 && !app.recipe.faceSmoothingEnabled {
+                    app.recipe.faceSmoothingEnabled = true
+                }
+            }
+            .tint(.yellow)
         }
     }
 }

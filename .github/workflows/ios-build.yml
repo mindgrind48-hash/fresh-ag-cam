@@ -20,7 +20,7 @@ on:
         type: string
 
 concurrency:
-  group: freshcam-linux-build-${{ github.ref }}
+  group: fresh-ag-cam-linux-build-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:

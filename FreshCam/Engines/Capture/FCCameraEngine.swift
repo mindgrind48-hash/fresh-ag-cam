@@ -14,6 +14,11 @@ public struct FCCameraStateSnapshot: Sendable {
     public var supportsDepthDelivery: Bool = false
     public var activeCameraLabel: String = "24mm Main"
     public var zoomFactor: CGFloat = 1.0
+    public var displayZoomFactor: CGFloat = 1.0
+    public var digitalCropFactor: CGFloat = 1.0
+    public var bayerCropFactor: CGFloat = 1.0
+    public var minDisplayZoom: CGFloat = 0.5
+    public var maxDisplayZoom: CGFloat = 8.0
     public var currentISO: Float = 100
     public var currentShutterSeconds: Double = 1.0 / 120.0
     public var exposureBias: Float = 0.0
@@ -34,6 +39,10 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
     private var currentLens: FCLensChoice = .wide
     private var currentIsFront = false
     private var currentDepthEnabled = false
+    private var currentDisplayZoom: CGFloat = 1.0
+    private var currentAppliedHardwareZoom: CGFloat = 1.0
+    private var currentDigitalCropFactor: CGFloat = 1.0
+    private var currentBayerCropFactor: CGFloat = 1.0
     private var currentRotationAngle: CGFloat = 90.0
     private var mirrorFront = true
 
@@ -70,6 +79,17 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             sessionQueue.async { [weak self] in
                 guard let self else { cont.resume(); return }
+                let clampedDisplayZoom = isFront
+                    ? max(1.0, min(self.currentDisplayZoom, 8.0))
+                    : (lens.displayZoom)
+                if !isFront {
+                    self.currentDisplayZoom = lens.displayZoom
+                } else if self.currentIsFront != isFront {
+                    self.currentDisplayZoom = 1.0
+                } else {
+                    self.currentDisplayZoom = clampedDisplayZoom
+                }
+
                 let needsDeviceRebuild = !self.isConfigured ||
                     self.currentIsFront != isFront ||
                     self.currentDepthEnabled != depthEnabled ||
@@ -88,6 +108,30 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
                 cont.resume()
             }
         }
+    }
+
+    public func setDisplayZoom(_ displayZoom: CGFloat) {
+        sessionQueue.async { [weak self] in
+            guard let self, let dev = self.currentDevice else { return }
+            let minZ: CGFloat = self.currentIsFront ? 1.0 : (
+                AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) != nil ? 0.5 : 1.0
+            )
+            let clamped = FCMath.clamp(displayZoom, min: minZ, max: 8.0)
+            self.currentDisplayZoom = clamped
+            if !self.currentIsFront {
+                if clamped < 0.99 { self.currentLens = .ultraWide }
+                else if clamped < 1.95 { self.currentLens = .wide }
+                else if clamped < 3.95 { self.currentLens = .crop2x }
+                else if clamped < 7.5 { self.currentLens = .tele4x }
+                else { self.currentLens = .tele8x }
+            }
+            self.applyZoomForCurrentLensLocked(device: dev)
+            self.publishStateLocked()
+        }
+    }
+
+    public func zoomCropSnapshot() -> (digitalCrop: CGFloat, bayerCrop: CGFloat) {
+        stateLock.withLock { (currentDigitalCropFactor, currentBayerCropFactor) }
     }
 
     public func applyRotationAngle(_ angle: CGFloat) {
@@ -349,7 +393,16 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         switch lens {
         case .ultraWide: return .builtInUltraWideCamera
         case .wide, .crop2x: return .builtInWideAngleCamera
-        case .tele4x: return .builtInTelephotoCamera
+        case .tele4x, .tele8x: return .builtInTelephotoCamera
+        }
+    }
+
+    private func opticalBaseDisplayZoom(for device: AVCaptureDevice) -> CGFloat {
+        if device.position == .front { return 1.0 }
+        switch device.deviceType {
+        case .builtInUltraWideCamera: return 0.5
+        case .builtInTelephotoCamera: return 4.0
+        default: return 1.0
         }
     }
 
@@ -381,34 +434,76 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
     }
 
     private func applyZoomForCurrentLensLocked(device: AVCaptureDevice) {
-        let targetZoom: CGFloat
+        let minHw = device.minAvailableVideoZoomFactor
+        let maxHw = max(minHw, min(device.maxAvailableVideoZoomFactor, 30.0))
+
+        let desiredDisplay: CGFloat
+        let targetHw: CGFloat
+        let effectiveDisplayAtHw: (CGFloat) -> CGFloat
+
         if device.position == .front {
-            targetZoom = max(1.0, device.minAvailableVideoZoomFactor)
+            desiredDisplay = FCMath.clamp(currentDisplayZoom, min: 1.0, max: 8.0)
+            targetHw = max(1.0, minHw) * desiredDisplay
+            let baseMin = max(1.0, minHw)
+            effectiveDisplayAtHw = { $0 / baseMin }
         } else if device.isVirtualDevice {
             let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
             let mainSwitch = switches.first ?? 2.0
             let teleSwitch = switches.count >= 2 ? switches[1] : (mainSwitch * 4.0)
-            switch currentLens {
-            case .ultraWide: targetZoom = max(1.0, device.minAvailableVideoZoomFactor)
-            case .wide: targetZoom = mainSwitch
-            case .crop2x: targetZoom = mainSwitch * 2.0
-            case .tele4x: targetZoom = teleSwitch
+            desiredDisplay = FCMath.clamp(currentDisplayZoom, min: 0.5, max: 8.0)
+            if desiredDisplay <= 1.0 {
+                let t = max(0.0, min(1.0, (desiredDisplay - 0.5) / 0.5))
+                targetHw = minHw + (mainSwitch - minHw) * t
+            } else if desiredDisplay <= 4.0 {
+                let t = (desiredDisplay - 1.0) / 3.0
+                targetHw = mainSwitch + (teleSwitch - mainSwitch) * t
+            } else {
+                // Linear magnification above 4× optical (8× = teleSwitch * 2.0)
+                targetHw = teleSwitch * (desiredDisplay / 4.0)
+            }
+            effectiveDisplayAtHw = { applied in
+                if applied <= mainSwitch {
+                    let span = max(mainSwitch - minHw, 0.001)
+                    return 0.5 + ((applied - minHw) / span) * 0.5
+                } else if applied <= teleSwitch {
+                    let span = max(teleSwitch - mainSwitch, 0.001)
+                    return 1.0 + ((applied - mainSwitch) / span) * 3.0
+                } else {
+                    return 4.0 * (applied / max(teleSwitch, 0.001))
+                }
             }
         } else {
-            switch currentLens {
-            case .crop2x: targetZoom = 2.0
-            default: targetZoom = max(1.0, device.minAvailableVideoZoomFactor)
-            }
+            let baseOptical = opticalBaseDisplayZoom(for: device)
+            desiredDisplay = FCMath.clamp(currentDisplayZoom, min: 0.5, max: 8.0)
+            targetHw = max(minHw, desiredDisplay / baseOptical)
+            effectiveDisplayAtHw = { applied in baseOptical * applied }
         }
 
-        let clamped = FCMath.clamp(targetZoom, min: device.minAvailableVideoZoomFactor, max: min(device.maxAvailableVideoZoomFactor, 25.0))
+        let clampedHw = FCMath.clamp(targetHw, min: minHw, max: maxHw)
         do {
             try device.lockForConfiguration()
             device.cancelVideoZoomRamp()
-            device.videoZoomFactor = clamped
+            device.videoZoomFactor = clampedHw
             device.unlockForConfiguration()
         } catch {
             FCLogger.camera.error("Zoom error: \(error.localizedDescription)")
+        }
+
+        let effectiveDisp = max(effectiveDisplayAtHw(clampedHw), 0.1)
+        let extraDigital = max(1.0, desiredDisplay / effectiveDisp)
+        let bayerCrop: CGFloat
+        if device.position == .front || device.isVirtualDevice {
+            bayerCrop = extraDigital
+        } else {
+            // Bayer RAW ignores device.videoZoomFactor, so compute full crop relative to physical sensor FOV.
+            let baseOptical = opticalBaseDisplayZoom(for: device)
+            bayerCrop = max(1.0, desiredDisplay / baseOptical)
+        }
+
+        stateLock.withLock {
+            currentAppliedHardwareZoom = clampedHw
+            currentDigitalCropFactor = extraDigital
+            currentBayerCropFactor = bayerCrop
         }
     }
 
@@ -425,6 +520,7 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
         } else {
             label = "\(currentLens.rawValue) \(currentLens.focalLabel)"
         }
+        let (digitalCrop, bayerCrop) = stateLock.withLock { (currentDigitalCropFactor, currentBayerCropFactor) }
 
         let snap = FCCameraStateSnapshot(
             isRunning: session.isRunning,
@@ -436,6 +532,11 @@ public final class FCCameraController: NSObject, @unchecked Sendable {
             supportsDepthDelivery: photoOutput.isDepthDataDeliveryEnabled,
             activeCameraLabel: label,
             zoomFactor: dev?.videoZoomFactor ?? 1.0,
+            displayZoomFactor: currentDisplayZoom,
+            digitalCropFactor: digitalCrop,
+            bayerCropFactor: bayerCrop,
+            minDisplayZoom: currentIsFront ? 1.0 : 0.5,
+            maxDisplayZoom: 8.0,
             currentISO: dev?.iso ?? 100,
             currentShutterSeconds: dev.map { CMTimeGetSeconds($0.exposureDuration) } ?? (1.0 / 120.0),
             exposureBias: dev?.exposureTargetBias ?? 0.0,
@@ -517,6 +618,9 @@ public final class FCCameraEngine: ObservableObject {
         await controller.reconfigure(lens: lens, isFront: isFront, depthEnabled: depthEnabled)
         refreshRotationCoordinator()
     }
+
+    public func setDisplayZoom(_ zoom: CGFloat) { controller.setDisplayZoom(zoom) }
+    public func zoomCropSnapshot() -> (digitalCrop: CGFloat, bayerCrop: CGFloat) { controller.zoomCropSnapshot() }
 
     public func stop() { controller.stop() }
     public func resumeIfConfigured() { controller.resumeIfConfigured() }

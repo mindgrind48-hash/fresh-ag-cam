@@ -23,6 +23,8 @@ public final class FCAppState: ObservableObject {
     @Published public var nightShutter: FCNightShutterOption = .auto
     @Published public var combinePortraitWithNightSight: Bool = false
     @Published public var lens: FCLensChoice = .wide
+    @Published public var aspectRatio: FCAspectRatio = .fourThree
+    @Published public var screenPortraitRatio: CGFloat = 9.0 / 19.5
     @Published public var isFrontCamera: Bool = false
     @Published public var flashMode: FCFlashMode = .off
     @Published public var recipe = FCEditRecipe()
@@ -90,11 +92,26 @@ public final class FCAppState: ObservableObject {
     public func selectLens(_ newLens: FCLensChoice) {
         guard !isCapturing else { return }
         FCHaptics.tick()
-        isFrontCamera = false
-        lens = newLens
-        Task {
-            await camera.reconfigure(lens: newLens, isFront: false, depthEnabled: shouldUseHardwareDepthSession)
+        if isFrontCamera {
+            let z = max(1.0, newLens.displayZoom)
+            camera.setDisplayZoom(z)
+        } else {
+            lens = newLens
+            Task {
+                await camera.reconfigure(lens: newLens, isFront: false, depthEnabled: shouldUseHardwareDepthSession)
+            }
         }
+    }
+
+    public func handlePinchZoom(_ newZoom: CGFloat) {
+        guard !isCapturing else { return }
+        camera.setDisplayZoom(newZoom)
+    }
+
+    public func cycleAspectRatio() {
+        aspectRatio = aspectRatio.next()
+        FCHaptics.tick()
+        showToast("Ratio: \(aspectRatio.rawValue)")
     }
 
     public func toggleFrontBackCamera() {
@@ -139,7 +156,9 @@ public final class FCAppState: ObservableObject {
         let req = FCCaptureRequest(
             mode: mode, hdrMode: hdrMode, frameCount: frameCount,
             nightShutter: nightShutter, combinePortraitWithNightSight: combinePortraitWithNightSight,
-            lens: lens, isFrontCamera: isFrontCamera, flashMode: flashMode, recipe: captureRecipe
+            lens: lens, isFrontCamera: isFrontCamera, flashMode: flashMode, recipe: captureRecipe,
+            aspectRatio: aspectRatio, screenPortraitRatio: screenPortraitRatio,
+            displayZoom: camera.state.displayZoomFactor
         )
         Task { await executeCapture(req) }
     }
@@ -154,7 +173,12 @@ public final class FCAppState: ObservableObject {
 
         do {
             let dims = camera.supportedMaxPhotoDimensions()
-            let lensLabel = req.isFrontCamera ? "Front" : "\(req.lens.rawValue) (\(req.lens.focalLabel))"
+            let (digitalCrop, bayerCrop) = camera.zoomCropSnapshot()
+            let ratio = req.aspectRatio
+            let scrRatio = req.screenPortraitRatio
+            let lensLabel = req.isFrontCamera
+                ? String(format: "Front %.1f×", req.displayZoom)
+                : "\(req.lens.rawValue) (\(req.lens.focalLabel))"
 
             // MODE 1: ZERO-PROCESS BAYER RAW
             if req.mode == .rawZero {
@@ -178,12 +202,15 @@ public final class FCAppState: ObservableObject {
                 var zeroRecipe = req.recipe
                 zeroRecipe.captureSharpening = 0.0
                 let isRAW = (frame.rawDNGData != nil)
+                let cropFactor = isRAW ? bayerCrop : digitalCrop
                 let engine = editorEngine
                 let baseBox = FCSendableBox(baseLinear)
                 let frameBox = FCSendableBox(frame)
                 let rec = zeroRecipe
                 let rawExported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
-                    let pair = engine.renderPair(linearInput: baseBox.value, recipe: rec, isSceneReferredLinear: isRAW)
+                    let zoomed = FCMath.cropCenterZoom(baseBox.value, zoomFactor: cropFactor)
+                    let framed = FCMath.cropToAspectRatio(zoomed, ratio: ratio, screenPortraitRatio: scrRatio)
+                    let pair = engine.renderPair(linearInput: framed, recipe: rec, isSceneReferredLinear: isRAW)
                     return engine.stylesBridge.encodeHybridHEIC(
                         sdrBaseImage: pair.sdrBaseImage,
                         linearHDRImage: rec.embedAdaptiveHDRGainMap ? pair.linearHDRImage : nil,
@@ -234,12 +261,22 @@ public final class FCAppState: ObservableObject {
                         preferOpticalMetalBokeh: (rec.bokehStyle != .circular),
                         isSceneReferredLinear: false
                     )
+                    let croppedSDR = FCMath.cropToAspectRatio(
+                        FCMath.cropCenterZoom(pair.sdrBaseImage, zoomFactor: digitalCrop),
+                        ratio: ratio, screenPortraitRatio: scrRatio
+                    )
+                    let croppedHDR = FCMath.cropToAspectRatio(
+                        FCMath.cropCenterZoom(pair.linearHDRImage, zoomFactor: digitalCrop),
+                        ratio: ratio, screenPortraitRatio: scrRatio
+                    )
+                    let keepUnCroppedAux = (digitalCrop <= 1.01 && ratio == .fourThree)
                     return engine.stylesBridge.encodeHybridHEIC(
-                        sdrBaseImage: pair.sdrBaseImage,
-                        linearHDRImage: rec.embedAdaptiveHDRGainMap ? pair.linearHDRImage : nil,
-                        metadata: df.metadata, depthData: df.depthData,
-                        portraitEffectsMatte: df.portraitEffectsMatte,
-                        semanticMattes: df.semanticMattes,
+                        sdrBaseImage: croppedSDR,
+                        linearHDRImage: rec.embedAdaptiveHDRGainMap ? croppedHDR : nil,
+                        metadata: df.metadata,
+                        depthData: keepUnCroppedAux ? df.depthData : nil,
+                        portraitEffectsMatte: keepUnCroppedAux ? df.portraitEffectsMatte : nil,
+                        semanticMattes: keepUnCroppedAux ? df.semanticMattes : [],
                         embedAdaptiveHDRGainMap: rec.embedAdaptiveHDRGainMap,
                         unlockStyles3: rec.unlockStyles3OnExport
                     )
@@ -275,7 +312,7 @@ public final class FCAppState: ObservableObject {
                     manualBracketExp = camera.clampedManualBracketExposure(durationSeconds: fixedShutter)
                     modifiedExposure = true
                 } else if camera.isCurrentSceneLowLight() {
-                    let autoDur = motion.recommendedNightShutterSeconds(isTelephoto: req.lens == .tele4x)
+                    let autoDur = motion.recommendedNightShutterSeconds(isTelephoto: req.lens == .tele4x || req.lens == .tele8x)
                     let durLabel = autoDur >= 0.5 ? String(format: "%.1fs", autoDur) : String(format: "1/%.0fs", 1.0 / max(autoDur, 0.01))
                     captureProgress = FCCaptureProgress(stage: "Auto Night Shutter (\(durLabel))…", fraction: 0.12)
                     _ = await camera.setManualExposureAndWait(durationSeconds: autoDur)
@@ -313,11 +350,15 @@ public final class FCAppState: ObservableObject {
                 let refFrame = frames.first(where: { $0.rawDNGData != nil }) ?? frames.first
                 let refFrameBox = FCSendableBox(refFrame)
 
+                let isNightRAW = (refFrame?.rawDNGData != nil)
+                let nightCropFactor = isNightRAW ? bayerCrop : digitalCrop
                 let processedNight = await Task.detached(priority: .userInitiated) { () -> (out: FCNightSightOutput, exported: FCExportedHEIC)? in
                     guard let nightOut = nEngine.processNightBurst(frames: frames, isFrontCamera: isFront) else { return nil }
+                    let zoomed = FCMath.cropCenterZoom(nightOut.linearHDRImage, zoomFactor: nightCropFactor)
+                    let framed = FCMath.cropToAspectRatio(zoomed, ratio: ratio, screenPortraitRatio: scrRatio)
                     let isSceneLinear = nightOut.usedBayerMosaic || (refFrameBox.value?.rawDNGData != nil)
                     let pair = eEngine.renderPair(
-                        linearInput: nightOut.linearHDRImage, recipe: finalNightRecipe,
+                        linearInput: framed, recipe: finalNightRecipe,
                         preferOpticalMetalBokeh: true, isSceneReferredLinear: isSceneLinear
                     )
                     guard let exported = eEngine.stylesBridge.encodeHybridHEIC(
@@ -402,13 +443,16 @@ public final class FCAppState: ObservableObject {
 
             captureProgress = FCCaptureProgress(stage: "AgX DSLR Tone Map & Adaptive HDR Export…", fraction: 0.88)
             let isSceneLinear = (savedDNG != nil) || badge.contains("Bayer") || badge.contains("RAW")
+            let photoCropFactor = (savedDNG != nil) ? bayerCrop : digitalCrop
             let eEngine = editorEngine
             let hdrBox = FCSendableBox(linearHDR)
             let metaBox = FCSendableBox(refMeta)
             let rec = req.recipe
             let photoExported = await Task.detached(priority: .userInitiated) { () -> FCExportedHEIC? in
+                let zoomed = FCMath.cropCenterZoom(hdrBox.value, zoomFactor: photoCropFactor)
+                let framed = FCMath.cropToAspectRatio(zoomed, ratio: ratio, screenPortraitRatio: scrRatio)
                 let pair = eEngine.renderPair(
-                    linearInput: hdrBox.value, recipe: rec, isSceneReferredLinear: isSceneLinear
+                    linearInput: framed, recipe: rec, isSceneReferredLinear: isSceneLinear
                 )
                 return eEngine.stylesBridge.encodeHybridHEIC(
                     sdrBaseImage: pair.sdrBaseImage,

@@ -78,6 +78,7 @@ public enum FCLensChoice: String, CaseIterable, Identifiable, Codable, Sendable 
     case wide = "1×"
     case crop2x = "2×"
     case tele4x = "4×"
+    case tele8x = "8×"
 
     public var id: String { rawValue }
 
@@ -87,7 +88,47 @@ public enum FCLensChoice: String, CaseIterable, Identifiable, Codable, Sendable 
         case .wide: return "24mm"
         case .crop2x: return "48mm"
         case .tele4x: return "100mm"
+        case .tele8x: return "200mm"
         }
+    }
+
+    public var displayZoom: CGFloat {
+        switch self {
+        case .ultraWide: return 0.5
+        case .wide: return 1.0
+        case .crop2x: return 2.0
+        case .tele4x: return 4.0
+        case .tele8x: return 8.0
+        }
+    }
+}
+
+public enum FCAspectRatio: String, CaseIterable, Identifiable, Codable, Sendable {
+    case fourThree = "4:3"
+    case sixteenNine = "16:9"
+    case square = "1:1"
+    case full = "Full"
+
+    public var id: String { rawValue }
+
+    /// Returns target width / height ratio for a portrait-held phone (`isLandscape == false`)
+    /// or landscape-held photo (`isLandscape == true`).
+    public func targetWidthOverHeight(isLandscape: Bool, screenPortraitRatio: CGFloat) -> CGFloat {
+        let portraitRatio: CGFloat
+        switch self {
+        case .fourThree: portraitRatio = 3.0 / 4.0
+        case .sixteenNine: portraitRatio = 9.0 / 16.0
+        case .square: portraitRatio = 1.0
+        case .full: portraitRatio = max(0.35, min(screenPortraitRatio, 0.9))
+        }
+        if portraitRatio == 1.0 { return 1.0 }
+        return isLandscape ? (1.0 / portraitRatio) : portraitRatio
+    }
+
+    public func next() -> FCAspectRatio {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .fourThree }
+        return all[(idx + 1) % all.count]
     }
 }
 
@@ -102,9 +143,9 @@ public enum FCFlashMode: String, CaseIterable, Identifiable, Codable, Sendable {
 public struct FCEditRecipe: Codable, Equatable, Sendable {
     // Skin & Texture (DSLR + iPhone 18 Pro Max inspired)
     public var faceSmoothingEnabled: Bool = false
-    public var skinSmoothing: Double = 0.38      // 0...1
-    public var microTexture: Double = 0.65       // 0...1 (pore retention)
-    public var rednessEvening: Double = 0.20     // 0...1
+    public var skinSmoothing: Double = 0.55      // 0...1
+    public var microTexture: Double = 0.55       // 0...1 (fine pore retention)
+    public var rednessEvening: Double = 0.25     // 0...1
     public var skinGlow: Double = 0.0            // 0...1
     public var filmGrain: Double = 0.0           // 0...1
 
@@ -155,6 +196,9 @@ public struct FCCaptureRequest: Sendable {
     public let isFrontCamera: Bool
     public let flashMode: FCFlashMode
     public let recipe: FCEditRecipe
+    public let aspectRatio: FCAspectRatio
+    public let screenPortraitRatio: CGFloat
+    public let displayZoom: CGFloat
     public let maxQualityMode: Bool
 
     public init(
@@ -168,6 +212,9 @@ public struct FCCaptureRequest: Sendable {
         isFrontCamera: Bool,
         flashMode: FCFlashMode,
         recipe: FCEditRecipe,
+        aspectRatio: FCAspectRatio = .fourThree,
+        screenPortraitRatio: CGFloat = 9.0 / 19.5,
+        displayZoom: CGFloat = 1.0,
         maxQualityMode: Bool = true
     ) {
         self.id = id
@@ -180,6 +227,9 @@ public struct FCCaptureRequest: Sendable {
         self.isFrontCamera = isFrontCamera
         self.flashMode = flashMode
         self.recipe = recipe
+        self.aspectRatio = aspectRatio
+        self.screenPortraitRatio = screenPortraitRatio
+        self.displayZoom = displayZoom
         self.maxQualityMode = maxQualityMode
     }
 }

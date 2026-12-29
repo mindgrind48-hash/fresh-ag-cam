@@ -362,8 +362,10 @@ private final class FCBracketCaptureProxy: NSObject, AVCapturePhotoCaptureDelega
         guard offsets.indices.contains(idx) else { return }
 
         let bayerBuf = photo.isRawPhoto ? FCBayerRAWBuffer.copy(from: photo.pixelBuffer) : nil
-        let needDNG = photo.isRawPhoto && (bayerBuf == nil || (keepDNGOnFirstOnly && idx == 0))
-        let rawData = needDNG ? photo.fileDataRepresentation() : nil
+        // Keep full DNG payload on every raw frame so CIRAWFilter linear merge can apply
+        // Apple's factory BlackLevel, WhiteLevel, OpcodeList2 lens shading GainMap, and
+        // ColorMatrix/ForwardMatrix on ALL 3..12 frames — preventing pink/magenta casts.
+        let rawData = photo.isRawPhoto ? photo.fileDataRepresentation() : nil
         let procData = photo.isRawPhoto ? nil : photo.fileDataRepresentation()
 
         let frame = FCCapturedFrame(

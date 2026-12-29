@@ -26,16 +26,20 @@ static inline float3 fcLinearP3ToSRGB(float3 linearP3) {
 }
 
 static inline float fcSkinProbability(float3 linearP3) {
-    float3 rgb = fcLinearP3ToSRGB(linearP3);
+    // Convert linear P3 -> display gamma sRGB with luminance normalization so
+    // darker/brighter skin tones and warm/cool indoor lighting remain matched.
+    float peak = max(max(linearP3.r, linearP3.g), max(linearP3.b, 1e-4f));
+    float3 normLin = (peak > 1.0f) ? (linearP3 / peak) : linearP3;
+    float3 rgb = fcLinearP3ToSRGB(normLin);
     float r = rgb.r * 255.0f;
     float g = rgb.g * 255.0f;
     float b = rgb.b * 255.0f;
     float y  =  0.299f * r + 0.587f * g + 0.114f * b;
     float cb = 128.0f - 0.168736f * r - 0.331264f * g + 0.5f * b;
     float cr = 128.0f + 0.5f * r - 0.418688f * g - 0.081312f * b;
-    float cbW = smoothstep(70.0f, 86.0f, cb) * (1.0f - smoothstep(122.0f, 138.0f, cb));
-    float crW = smoothstep(127.0f, 139.0f, cr) * (1.0f - smoothstep(170.0f, 186.0f, cr));
-    float lumW = smoothstep(20.0f, 52.0f, y);
+    float cbW = smoothstep(64.0f, 82.0f, cb) * (1.0f - smoothstep(126.0f, 144.0f, cb));
+    float crW = smoothstep(124.0f, 136.0f, cr) * (1.0f - smoothstep(176.0f, 194.0f, cr));
+    float lumW = smoothstep(10.0f, 36.0f, y);
     return clamp(cbW * crW * lumW, 0.0f, 1.0f);
 }
 
@@ -614,8 +618,16 @@ struct FCSkinParams {
     float smoothStrength;
     float textureRetention;
     float rednessEvening;
-    float reserved;
+    float radiusScale;
 };
+
+static inline float3 fcLinToGamma(float3 c) {
+    return pow(max(c, float3(1e-6f)), float3(1.0f / 2.2f));
+}
+
+static inline float3 fcGammaToLin(float3 g) {
+    return pow(max(g, float3(1e-6f)), float3(2.2f));
+}
 
 kernel void fcBilateralSkinSmooth(
     texture2d<float, access::read> inTex [[texture(0)]],
@@ -630,40 +642,77 @@ kernel void fcBilateralSkinSmooth(
 
     float4 center = inTex.read(gid);
     float maskVal = clamp(maskTex.read(gid).r, 0.0f, 1.0f);
-    float skinW = maskVal * fcSkinProbability(center.rgb);
+    // Vision/Apple face skin mask already carves out eyes, eyebrows, lips & hair.
+    // Blend probability with a protective floor inside the face mask so warm/cool
+    // or shadowed skin always gets softened cleanly.
+    float prob = fcSkinProbability(center.rgb);
+    float skinW = maskVal * max(prob, smoothstep(0.35f, 0.85f, maskVal) * 0.65f);
     if (skinW < 0.02f || (p.smoothStrength < 0.005f && p.rednessEvening < 0.005f)) {
         outTex.write(center, gid);
         return;
     }
 
-    float3 sum = float3(0.0f);
-    float wSum = 0.0f;
-    float sigmaC = 0.075f + 0.045f * p.smoothStrength;
+    // Operate in perceptual gamma space so bilateral thresholds stay consistent
+    // across SDR, HDR+ linear, Night Sight, and all skin tones.
+    float3 centerRGB = max(center.rgb, float3(0.0f));
+    float maxC = max(max(centerRGB.r, centerRGB.g), centerRGB.b);
+    float hdrScale = (maxC > 1.0f) ? maxC : 1.0f;
+    float3 cNorm = fcLinToGamma(centerRGB / hdrScale);
+
+    int stepWide = max(2, int(round(max(p.radiusScale, 1.0f) * 2.0f)));
+    int stepFine = max(1, int(round(max(p.radiusScale, 1.0f) * 0.75f)));
+
+    // 1. Wide edge-preserving bilateral base (smooths blemishes & blotchy tone)
+    float3 sumWide = float3(0.0f);
+    float wSumWide = 0.0f;
+    float sigmaC = 0.095f + 0.095f * clamp(p.smoothStrength, 0.0f, 1.0f);
     float invSigmaC = 1.0f / (2.0f * sigmaC * sigmaC);
 
     for (int dy = -3; dy <= 3; dy++) {
-        int sy = clamp(int(gid.y) + dy * 2, 0, int(h) - 1);
+        int sy = clamp(int(gid.y) + dy * stepWide, 0, int(h) - 1);
         for (int dx = -3; dx <= 3; dx++) {
-            int sx = clamp(int(gid.x) + dx * 2, 0, int(w) - 1);
-            float3 s = inTex.read(uint2(sx, sy)).rgb;
-            float3 diff = s - center.rgb;
+            int sx = clamp(int(gid.x) + dx * stepWide, 0, int(w) - 1);
+            float3 sLin = max(inTex.read(uint2(sx, sy)).rgb, float3(0.0f));
+            float3 sG = fcLinToGamma(sLin / hdrScale);
+            float3 diff = sG - cNorm;
             float rw = exp(-dot(diff, diff) * invSigmaC);
-            float sw = exp(-float(dx * dx + dy * dy) * 0.14f);
+            float sw = exp(-float(dx * dx + dy * dy) * 0.12f);
             float ww = rw * sw;
-            sum += s * ww;
-            wSum += ww;
+            sumWide += sG * ww;
+            wSumWide += ww;
         }
     }
+    float3 lowFreq = sumWide / max(wSumWide, 1e-5f);
 
-    float3 lowFreq = sum / max(wSum, 1e-5f);
-    float3 highFreq = center.rgb - lowFreq;
-    float3 reconstructed = lowFreq + highFreq * clamp(p.textureRetention, 0.0f, 1.0f);
-    float3 result = mix(center.rgb, reconstructed, clamp(skinW * p.smoothStrength, 0.0f, 0.90f));
+    // 2. Fine high-frequency pore layer (isolated from mid-frequency blotches!)
+    float3 sumFine = float3(0.0f);
+    float wSumFine = 0.0f;
+    for (int dy = -1; dy <= 1; dy++) {
+        int sy = clamp(int(gid.y) + dy * stepFine, 0, int(h) - 1);
+        for (int dx = -1; dx <= 1; dx++) {
+            int sx = clamp(int(gid.x) + dx * stepFine, 0, int(w) - 1);
+            float3 sLin = max(inTex.read(uint2(sx, sy)).rgb, float3(0.0f));
+            float3 sG = fcLinToGamma(sLin / hdrScale);
+            float sw = (dx == 0 && dy == 0) ? 0.25f : 0.09375f;
+            sumFine += sG * sw;
+            wSumFine += sw;
+        }
+    }
+    float3 fineMean = sumFine / max(wSumFine, 1e-5f);
+    float3 poreDetail = cNorm - fineMean;
+
+    // Recombine smooth base + controlled fine pores (prevents microTexture from cancelling smoothing!)
+    float3 smoothedG = lowFreq + poreDetail * clamp(p.textureRetention, 0.0f, 1.0f);
+    float mixAmt = clamp(skinW * clamp(p.smoothStrength, 0.0f, 1.0f), 0.0f, 0.92f);
+    float3 resultG = mix(cNorm, smoothedG, mixAmt);
+    float3 result = fcGammaToLin(clamp(resultG, 0.0f, 1.5f)) * hdrScale;
 
     if (p.rednessEvening > 0.005f) {
-        float redExcess = max(0.0f, result.r - max(result.g, result.b) * 1.16f);
-        result.r -= redExcess * p.rednessEvening * skinW * 0.50f;
-        result.g += redExcess * p.rednessEvening * skinW * 0.10f;
+        float redExcess = max(0.0f, resultG.r - max(resultG.g, resultG.b) * 1.12f);
+        float3 evening = resultG;
+        evening.r -= redExcess * p.rednessEvening * skinW * 0.45f;
+        evening.g += redExcess * p.rednessEvening * skinW * 0.12f;
+        result = fcGammaToLin(clamp(evening, 0.0f, 1.5f)) * hdrScale;
     }
 
     outTex.write(float4(max(result, float3(0.0f)), center.a), gid);

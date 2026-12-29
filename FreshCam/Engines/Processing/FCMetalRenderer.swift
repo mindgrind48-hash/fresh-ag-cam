@@ -333,13 +333,14 @@ public final class FCMetalRenderer: @unchecked Sendable {
             var smoothStrength: Float
             var textureRetention: Float
             var rednessEvening: Float
-            var reserved: Float
+            var radiusScale: Float
         }
+        let radiusScale = max(1.0, Float(min(w, h)) / 720.0)
         var p = Params(
             smoothStrength: FCMath.clamp(smoothStrength, min: 0, max: 1),
             textureRetention: FCMath.clamp(microTexture, min: 0, max: 1),
             rednessEvening: FCMath.clamp(redness, min: 0, max: 1),
-            reserved: 0
+            radiusScale: radiusScale
         )
         enc.setComputePipelineState(pipe)
         enc.setTexture(inTex, index: 0)

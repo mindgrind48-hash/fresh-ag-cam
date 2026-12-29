@@ -33,34 +33,36 @@ public final class FCHDRFusionEngine: @unchecked Sendable {
     ) -> FCHDRFusionOutput? {
         guard !frames.isEmpty else { return nil }
 
-        // 1. Primary path: Genuine 14-bit Bayer RAW mosaic merge on Metal GPU
+        // 1. Primary path: Linear CIRAWFilter DNG decode + 16-bit half-float Metal HDR merge.
+        // Uses Apple's factory BlackLevel, WhiteLevel, OpcodeList2 lens shading GainMap,
+        // AnalogBalance, and ForwardMatrix/ColorMatrix with ZERO Apple boost/sharpening/NR —
+        // guaranteeing 0% pink/magenta casts across all 3 rear lenses (0.5×, 1×, 4×).
+        let dngFrames = frames.filter { $0.rawDNGData != nil }
+        if dngFrames.count >= 2 {
+            let refIdx = pickShortReferenceIndex(dngFrames)
+            let refFrame = dngFrames[refIdx]
+            let refProd = FCRawEngine.exposureProduct(from: refFrame.metadata)
+            let boostEV = Double(log2(max(exposureBoost, 0.1)))
+            if let merged = mergeDNGFramesStreamed(
+                dngFrames,
+                refIdx: refIdx,
+                refProd: refProd,
+                extraEV: boostEV
+            ) {
+                return FCHDRFusionOutput(
+                    linearHDRImage: merged,
+                    usedBayerMosaic: false,
+                    mergedFrameCount: dngFrames.count,
+                    pipelineSummary: "\(hdrMode.shortLabel) RAW-Linear (\(dngFrames.count)f)"
+                )
+            }
+        }
+
+        // 2. Fallback path: Direct 14-bit Bayer RAW mosaic merge if full DNG bytes are unavailable
         let bayerFrames = frames.filter { $0.bayerBuffer != nil }
         if bayerFrames.count >= 2,
            let bayerResult = mergeBayerBurst(bayerFrames, hdrMode: hdrMode, exposureBoost: exposureBoost) {
             return bayerResult
-        }
-
-        // 2. Secondary path: CIRAWFilter linear DNG decode + 16-bit half-float RGB merge
-        let dngFrames = frames.filter { $0.rawDNGData != nil }
-        if dngFrames.count >= 2 {
-            let refIdx = pickShortReferenceIndex(dngFrames)
-            let refProd = FCRawEngine.exposureProduct(from: dngFrames[refIdx].metadata)
-            var ciFrames: [CIImage] = []
-            for (i, frame) in dngFrames.enumerated() {
-                guard let dng = frame.rawDNGData,
-                      let dev = rawEngine.developZeroProcess(data: dng) else { continue }
-                let compEV = computeCompensationEV(frame: frame, reference: dngFrames[refIdx], refProd: refProd)
-                ciFrames.append(applyEV(dev, ev: compEV + Double(log2(max(exposureBoost, 0.1)))))
-                if i == refIdx {}
-            }
-            if ciFrames.count >= 2, let merged = mergeRGBFrames(ciFrames, referenceIndex: min(refIdx, ciFrames.count - 1)) {
-                return FCHDRFusionOutput(
-                    linearHDRImage: merged,
-                    usedBayerMosaic: false,
-                    mergedFrameCount: ciFrames.count,
-                    pipelineSummary: "\(hdrMode.shortLabel) RAW-Linear (\(ciFrames.count)f)"
-                )
-            }
         }
 
         // 3. Processed HEIC / Front camera 16-bit half-float multi-frame merge
@@ -331,6 +333,125 @@ public final class FCHDRFusionEngine: @unchecked Sendable {
             mergedFrameCount: frames.count,
             pipelineSummary: "\(hdrMode.shortLabel) Bayer RCD (\(frames.count)f)"
         )
+    }
+
+    // MARK: - Streamed Linear CIRAWFilter DNG Multi-Frame GPU Merge (Zero Pink, Low RAM)
+
+    private func mergeDNGFramesStreamed(
+        _ frames: [FCCapturedFrame],
+        refIdx: Int,
+        refProd: Double?,
+        extraEV: Double
+    ) -> CIImage? {
+        guard frames.count >= 2,
+              let device = renderer.device,
+              let queue = renderer.commandQueue,
+              let mergePipe = renderer.rgbMergePipeline,
+              let normPipe = renderer.rgbNormalizePipeline else {
+            return nil
+        }
+
+        let safeRefIdx = FCMath.clamp(refIdx, min: 0, max: frames.count - 1)
+        let refFrame = frames[safeRefIdx]
+        guard let refDNG = refFrame.rawDNGData,
+              let refRaw = rawEngine.developZeroProcess(data: refDNG) else {
+            return nil
+        }
+        // Compensate intentional HDR+ underexposure (-1.5 EV -> natural midtone level in linear space)
+        let refLiftEV: Double = (refFrame.exposureBiasUsed < -0.5)
+            ? min(Double(-refFrame.exposureBiasUsed) * 0.85, 1.8)
+            : 0.0
+        let refImg = applyEV(refRaw, ev: refLiftEV + extraEV)
+        let bounds = refImg.extent.integral
+        let w = Int(bounds.width), h = Int(bounds.height)
+        guard w > 0, h > 0,
+              let refTex = renderer.makeRGBA16FloatTexture(from: refImg, extent: bounds) else {
+            return nil
+        }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .shared
+        guard let cA = device.makeTexture(descriptor: desc),
+              let cB = device.makeTexture(descriptor: desc),
+              let wA = device.makeTexture(descriptor: desc),
+              let wB = device.makeTexture(descriptor: desc),
+              let outTex = device.makeTexture(descriptor: desc) else {
+            return refImg
+        }
+
+        struct MergeParams {
+            var ghostThreshold: Float
+            var wellExposedSigma: Float
+            var isFirstFrame: Float
+            var isReferenceFrame: Float
+        }
+
+        let refCG = renderer.renderToCGImage(refImg, extent: bounds)
+        var readC = cA, writeC = cB
+        var readW = wA, writeW = wB
+        var started = false
+        var mergedCount = 0
+
+        for (i, frame) in frames.enumerated() {
+            let alignedTex: MTLTexture? = autoreleasepool {
+                let frameCI: CIImage
+                if i == safeRefIdx {
+                    frameCI = refImg
+                } else {
+                    guard let dng = frame.rawDNGData,
+                          let dev = rawEngine.developZeroProcess(data: dng) else { return nil }
+                    let compEV = computeCompensationEV(frame: frame, reference: refFrame, refProd: refProd)
+                    let leveled = applyEV(dev, ev: compEV + refLiftEV + extraEV)
+                    frameCI = alignRGB(leveled, toRefCG: refCG, bounds: bounds)
+                }
+                return renderer.makeRGBA16FloatTexture(from: frameCI, extent: bounds)
+            }
+            guard let frameTex = alignedTex,
+                  let cmd = queue.makeCommandBuffer(),
+                  let enc = cmd.makeComputeCommandEncoder() else { continue }
+            var p = MergeParams(
+                ghostThreshold: 0.24,
+                wellExposedSigma: 0.30,
+                isFirstFrame: started ? 0.0 : 1.0,
+                isReferenceFrame: i == safeRefIdx ? 1.0 : 0.0
+            )
+            enc.setComputePipelineState(mergePipe)
+            enc.setTexture(refTex, index: 0)
+            enc.setTexture(frameTex, index: 1)
+            enc.setTexture(readC, index: 2)
+            enc.setTexture(readW, index: 3)
+            enc.setTexture(writeC, index: 4)
+            enc.setTexture(writeW, index: 5)
+            enc.setBytes(&p, length: MemoryLayout<MergeParams>.stride, index: 0)
+            renderer.dispatch(enc, pipeline: mergePipe, width: w, height: h)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            if cmd.status == .completed {
+                swap(&readC, &writeC)
+                swap(&readW, &writeW)
+                started = true
+                mergedCount += 1
+            }
+        }
+
+        guard started, mergedCount >= 1,
+              let cmd = queue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else { return refImg }
+        enc.setComputePipelineState(normPipe)
+        enc.setTexture(readC, index: 0)
+        enc.setTexture(readW, index: 1)
+        enc.setTexture(outTex, index: 2)
+        renderer.dispatch(enc, pipeline: normPipe, width: w, height: h)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { return refImg }
+
+        return CIImage(mtlTexture: outTex, options: [.colorSpace: renderer.workingColorSpace])?
+            .transformed(by: CGAffineTransform(translationX: bounds.minX, y: bounds.minY))
+            .cropped(to: bounds)
     }
 
     // MARK: - 16-bit Half-Float RGB Multi-Frame Merge (Front Camera / Fallback)

@@ -108,7 +108,7 @@ public final class FCSkinTextureEngine: @unchecked Sendable {
             return nil
         }
 
-        let maskW = min(Int(extent.width), 512)
+        let maskW = min(Int(extent.width), 768)
         let maskH = max(1, Int(Double(maskW) * Double(extent.height / max(extent.width, 1))))
         guard let ctx = CGContext(
             data: nil,

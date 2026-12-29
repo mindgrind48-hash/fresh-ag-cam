@@ -1,5 +1,6 @@
 import Foundation
 import CoreMedia
+import CoreImage
 import OSLog
 import UIKit
 
@@ -118,6 +119,56 @@ public enum FCMath {
             idx = end
         }
         return chunks
+    }
+
+    /// Center-crops `image` by `zoomFactor` (> 1.0 zooms in). Keeps origin at (0, 0).
+    public static func cropCenterZoom(_ image: CIImage, zoomFactor: CGFloat) -> CIImage {
+        let z = max(zoomFactor, 1.0)
+        guard z > 1.01 else { return image }
+        let ext = image.extent
+        guard ext.width > 1, ext.height > 1 else { return image }
+        let newW = ext.width / z
+        let newH = ext.height / z
+        let rect = CGRect(
+            x: ext.midX - newW * 0.5,
+            y: ext.midY - newH * 0.5,
+            width: newW,
+            height: newH
+        ).integral
+        let cropped = image.cropped(to: rect)
+        return cropped.transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+    }
+
+    /// Center-crops `image` to match `ratio` exactly (matching the live viewfinder!).
+    /// Automatically respects portrait vs landscape image orientation.
+    public static func cropToAspectRatio(_ image: CIImage, ratio: FCAspectRatio, screenPortraitRatio: CGFloat) -> CIImage {
+        let ext = image.extent
+        guard ext.width > 1, ext.height > 1 else { return image }
+        let isLandscape = ext.width > ext.height
+        let targetAspect = ratio.targetWidthOverHeight(isLandscape: isLandscape, screenPortraitRatio: screenPortraitRatio)
+        let currentAspect = ext.width / ext.height
+        guard abs(currentAspect - targetAspect) > 0.01 else {
+            return ext.origin == .zero ? image : image.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+        }
+        let cropW: CGFloat
+        let cropH: CGFloat
+        if currentAspect > targetAspect {
+            // Too wide — crop left/right
+            cropH = ext.height
+            cropW = cropH * targetAspect
+        } else {
+            // Too tall — crop top/bottom
+            cropW = ext.width
+            cropH = cropW / targetAspect
+        }
+        let rect = CGRect(
+            x: ext.midX - cropW * 0.5,
+            y: ext.midY - cropH * 0.5,
+            width: cropW,
+            height: cropH
+        ).integral
+        let cropped = image.cropped(to: rect)
+        return cropped.transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
     }
 
     public static func deviceModelIdentifier() -> String {

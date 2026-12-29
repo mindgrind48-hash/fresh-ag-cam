@@ -1,4 +1,5 @@
 import XCTest
+import CoreImage
 @testable import FreshCam
 
 final class FreshCamTests: XCTestCase {
@@ -38,5 +39,21 @@ final class FreshCamTests: XCTestCase {
         XCTAssertEqual(levels.x, 512, accuracy: 0.01)
         XCTAssertEqual(levels.y, 522, accuracy: 0.01)
         XCTAssertEqual(levels.z, 530, accuracy: 0.01)
+    }
+
+    func testZoom8xAndAspectRatioCropping() {
+        XCTAssertEqual(FCLensChoice.tele8x.displayZoom, 8.0, accuracy: 0.001)
+        XCTAssertEqual(FCAspectRatio.fourThree.targetWidthOverHeight(isLandscape: false, screenPortraitRatio: 9.0 / 19.5), 0.75, accuracy: 0.001)
+        XCTAssertEqual(FCAspectRatio.sixteenNine.targetWidthOverHeight(isLandscape: false, screenPortraitRatio: 9.0 / 19.5), 9.0 / 16.0, accuracy: 0.001)
+        XCTAssertEqual(FCAspectRatio.square.targetWidthOverHeight(isLandscape: false, screenPortraitRatio: 9.0 / 19.5), 1.0, accuracy: 0.001)
+
+        let src = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 3000, height: 4000))
+        let sq = FCMath.cropToAspectRatio(src, ratio: .square, screenPortraitRatio: 9.0 / 19.5)
+        XCTAssertEqual(sq.extent.width, 3000, accuracy: 1.0)
+        XCTAssertEqual(sq.extent.height, 3000, accuracy: 1.0)
+
+        let z2 = FCMath.cropCenterZoom(src, zoomFactor: 2.0)
+        XCTAssertEqual(z2.extent.width, 1500, accuracy: 1.0)
+        XCTAssertEqual(z2.extent.height, 2000, accuracy: 1.0)
     }
 }

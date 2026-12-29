@@ -25,7 +25,9 @@ public final class FCRawEngine: @unchecked Sendable {
         filter.isGamutMappingEnabled = true
         filter.isLensCorrectionEnabled = lensCorrection
         filter.isDraftModeEnabled = false
-        return filter.outputImage
+        guard let out = filter.outputImage else { return nil }
+        let ext = out.extent
+        return ext.origin == .zero ? out : out.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
     }
 
     public func developZeroProcess(url: URL, exposureEV: Double = 0.0, lensCorrection: Bool = true) -> CIImage? {

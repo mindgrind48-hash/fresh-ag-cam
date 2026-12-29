@@ -197,7 +197,20 @@ public struct FCBayerRAWCalibration: Sendable, Equatable {
 
         let cameraToXYZD50: [Float]?
         if forwardMatrix.count >= 9 {
-            cameraToXYZD50 = Array(forwardMatrix.prefix(9))
+            let fm = Array(forwardMatrix.prefix(9))
+            // Sanity-check ForwardMatrix row sums against D50 [0.96422, 1.0, 0.82521].
+            // If malformed/pink-skewed, normalize or fall back to ColorMatrix.
+            let rx = fm[0] + fm[1] + fm[2]
+            let ry = fm[3] + fm[4] + fm[5]
+            let rz = fm[6] + fm[7] + fm[8]
+            let fmValid = abs(rx - 0.96422) < 0.20 && abs(ry - 1.0) < 0.20 && abs(rz - 0.82521) < 0.20
+            if fmValid {
+                cameraToXYZD50 = normalizeRowsToD50White(fm)
+            } else if colorMatrix.count >= 9, let inv = invert3x3(Array(colorMatrix.prefix(9))) {
+                cameraToXYZD50 = normalizeRowsToD50White(inv)
+            } else {
+                cameraToXYZD50 = normalizeRowsToD50White(fm)
+            }
         } else if colorMatrix.count >= 9, let inv = invert3x3(Array(colorMatrix.prefix(9))) {
             // Normalize white-balanced [1,1,1] to exact D50 white so zero pink/magenta tint occurs.
             cameraToXYZD50 = normalizeRowsToD50White(inv)
@@ -333,11 +346,22 @@ public struct FCBayerRAWCalibration: Sendable, Equatable {
             guard !visited.contains(ifd), let nEntries = u16(ifd) else { continue }
             visited.insert(ifd)
             let count = min(Int(nEntries), 256)
+            var isCFAOrFullIFD = false
+            var localBlack: [Float] = []
+            var localWhite: [Float] = []
             for i in 0..<count {
                 let eo = ifd + 2 + i * 12
                 guard let tag = u16(eo), let type = u16(eo + 2), let cnt = u32(eo + 4) else { break }
                 let vo = eo + 8
                 switch tag {
+                case 0x0106: // PhotometricInterpretation (32803 = CFA Bayer)
+                    if let pi = readFloats(type: type, count: Int(cnt), valOff: vo).first, Int(pi) == 32803 {
+                        isCFAOrFullIFD = true
+                    }
+                case 0x0115: // SamplesPerPixel (1 = Bayer RAW)
+                    if let spp = readFloats(type: type, count: Int(cnt), valOff: vo).first, Int(spp) == 1 {
+                        isCFAOrFullIFD = true
+                    }
                 case 0x014A:
                     for off in readFloats(type: type, count: Int(cnt), valOff: vo) {
                         let io = Int(off)
@@ -345,10 +369,10 @@ public struct FCBayerRAWCalibration: Sendable, Equatable {
                     }
                 case 0xC61A:
                     let v = readFloats(type: type, count: Int(cnt), valOff: vo)
-                    if !v.isEmpty { res.blackLevel = v }
+                    if !v.isEmpty { localBlack = v }
                 case 0xC61D:
                     let v = readFloats(type: type, count: Int(cnt), valOff: vo)
-                    if !v.isEmpty { res.whiteLevel = v }
+                    if !v.isEmpty { localWhite = v }
                 case 0xC628:
                     let v = readFloats(type: type, count: Int(cnt), valOff: vo)
                     if v.count >= 3 && res.asShotNeutral.isEmpty { res.asShotNeutral = v }
@@ -370,6 +394,12 @@ public struct FCBayerRAWCalibration: Sendable, Equatable {
                     if let f = readFloats(type: type, count: Int(cnt), valOff: vo).first, res.illuminant2 == nil { res.illuminant2 = f }
                 default: break
                 }
+            }
+            if !localBlack.isEmpty && (isCFAOrFullIFD || res.blackLevel.isEmpty) {
+                res.blackLevel = localBlack
+            }
+            if !localWhite.isEmpty && (isCFAOrFullIFD || res.whiteLevel.isEmpty) {
+                res.whiteLevel = localWhite
             }
             if let next = u32(ifd + 2 + Int(nEntries) * 12), next > 0, Int(next) < data.count {
                 queue.append(Int(next))

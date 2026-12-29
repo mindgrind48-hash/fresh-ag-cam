@@ -12,9 +12,12 @@ public struct PhotoEditorView: View {
     @State private var baseLinearImage: CIImage? = nil
     @State private var loadedFromSceneLinearRAW = false
     @State private var previewUIImage: UIImage? = nil
+    @State private var originalUIImage: UIImage? = nil
+    @State private var showingOriginal = false
     @State private var isRendering = false
     @State private var isExporting = false
     @State private var statusBanner: String? = nil
+    @State private var previewTask: Task<Void, Never>? = nil
 
     public init(item: FCVaultItem) {
         self.item = item
@@ -26,7 +29,7 @@ public struct PhotoEditorView: View {
             VStack(spacing: 0) {
                 ZStack {
                     Color.black
-                    if let ui = previewUIImage {
+                    if let ui = showingOriginal ? (originalUIImage ?? previewUIImage) : previewUIImage {
                         Image(uiImage: ui).resizable().scaledToFit()
                     } else {
                         ProgressView().tint(.yellow)
@@ -49,10 +52,10 @@ public struct PhotoEditorView: View {
                 Form {
                     Section("Skin & Texture (iPhone 18 Pro Max Inspired)") {
                         Toggle("Enable Face Smoothing", isOn: $recipe.faceSmoothingEnabled)
-                        slider("Skin Smoothing", $recipe.skinSmoothing, 0...1)
+                        slider("Skin Smoothing", $recipe.skinSmoothing, 0...1, enablesSkin: true)
                         slider("Micro-Texture (Pores)", $recipe.microTexture, 0...1)
-                        slider("Redness Evening", $recipe.rednessEvening, 0...1)
-                        slider("Soft Glow", $recipe.skinGlow, 0...1)
+                        slider("Redness Evening", $recipe.rednessEvening, 0...1, enablesSkin: true)
+                        slider("Soft Glow", $recipe.skinGlow, 0...1, enablesSkin: true)
                         slider("Film Grain", $recipe.filmGrain, 0...1)
                     }
 
@@ -101,21 +104,43 @@ public struct PhotoEditorView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("Close") { dismiss() } }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Preview") { Task { await refreshPreview() } }.disabled(isRendering)
+                    Button(showingOriginal ? "After" : "Before") {
+                        showingOriginal.toggle()
+                        FCHaptics.tick()
+                    }
+                    .disabled(originalUIImage == nil)
                 }
             }
             .task { await loadOriginal() }
+            .onChange(of: recipe) { _, _ in
+                guard baseLinearImage != nil else { return }
+                scheduleAutoPreview()
+            }
         }
     }
 
-    private func slider(_ label: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
+    private func scheduleAutoPreview() {
+        previewTask?.cancel()
+        previewTask = Task {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            await refreshPreview()
+        }
+    }
+
+    private func slider(_ label: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, enablesSkin: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(label).font(.subheadline)
                 Spacer()
                 Text(String(format: "%.2f", value.wrappedValue)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            Slider(value: value, in: range).tint(.yellow)
+            Slider(value: value, in: range) { editing in
+                if !editing && enablesSkin && value.wrappedValue > 0.01 && !recipe.faceSmoothingEnabled {
+                    recipe.faceSmoothingEnabled = true
+                }
+            }
+            .tint(.yellow)
         }
     }
 
@@ -146,6 +171,19 @@ public struct PhotoEditorView: View {
 
         baseLinearImage = decoded?.box.value
         loadedFromSceneLinearRAW = decoded?.isLinearRAW ?? false
+        if let base = decoded?.box.value {
+            let ext = base.extent
+            let maxEdge = max(ext.width, ext.height)
+            let scale = maxEdge > 1200 ? (1200.0 / maxEdge) : 1.0
+            let scaled = scale < 1.0 ? base.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : base
+            let eng = app.editorEngine
+            let scaledBox = FCSendableBox(scaled)
+            let origImg = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let cg = eng.renderer.renderToCGImage(scaledBox.value) else { return nil }
+                return UIImage(cgImage: cg)
+            }.value
+            originalUIImage = origImg
+        }
         await refreshPreview()
     }
 
